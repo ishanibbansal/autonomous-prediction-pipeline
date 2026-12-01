@@ -1,0 +1,43 @@
+// Field-number-compatible subset of the Apache-2.0 Waymo Open Dataset
+// dataset.proto. Camera JPEG bytes and LiDAR range-image messages stay opaque
+// length-delimited fields so Frame.ParseFromString does not decode them.
+syntax = "proto2";
+
+package waymo.open_dataset;
+
+import "waymo_open_dataset/label.proto";
+
+message Transform {
+  repeated double transform = 1 [packed = true];
+}
+
+message Context {
+  optional string name = 1;
+}
+
+message CameraImage {
+  optional bytes image = 2;
+  optional bytes pose = 3;
+  optional bytes camera_segmentation_label = 10;
+}
+
+message Laser {
+  optional bytes ri_return1 = 2;
+  optional bytes ri_return2 = 3;
+}
+
+message Frame {
+  extensions 1000 to max;
+
+  optional Context context = 1;
+  optional int64 timestamp_micros = 2;
+  optional Transform pose = 3;
+  repeated CameraImage images = 4;
+  repeated Laser lasers = 5;
+  repeated Label laser_labels = 6;
+  optional bytes no_label_zones = 7;
+  optional bytes camera_labels = 8;
+  optional bytes projected_lidar_labels = 9;
+  optional bytes map_features = 10;
+  optional bytes map_pose_offset = 11;
+}

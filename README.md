@@ -157,6 +157,64 @@ python3 tools/make_gif.py \
 
 Engineering decisions and verification notes live in [`docs/dev_log.md`](docs/dev_log.md).
 
+## Milestone 4, Phase 1
+
+`tools/export_waymo_to_csv.py` turns uncompressed Waymo Perception TFRecords into paired CSVs. It does not import TensorFlow. `waymo_benchmark` tracks those CSVs and scores confirmed forecasts. It is built only when `PREDICTION_BUILD_EXAMPLES` is ON, which remains OFF by default. Neither tool changes `include/prediction`.
+
+### Bindings
+
+The exporter imports `waymo_open_dataset.dataset_pb2.Frame`. Generate that module from the field-number-compatible protos in `tools/waymo_proto`. Camera JPEG and LiDAR range-image bytes stay opaque; they are not decoded. Checksums are in-tree CRC-32C (Castagnoli) plus the TensorFlow TFRecord mask. The check value is `CRC-32C("123456789") == 0xE3069283`. No checksum package is required.
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install 'protobuf>=4.25' 'grpcio-tools==1.76.0'
+.venv/bin/python -m grpc_tools.protoc -I tools/waymo_proto --python_out=tools/waymo_proto \
+  tools/waymo_proto/waymo_open_dataset/label.proto \
+  tools/waymo_proto/waymo_open_dataset/dataset.proto
+export PYTHONPATH=tools/waymo_proto
+```
+
+That path was tested with protobuf 6.33.6 against a real Perception record. The official `waymo-open-dataset` wheel is not used because it pulls in the TensorFlow runtime.
+
+### Export
+
+Pass exactly one of `--input-file` or repeatable `--input-dir`, plus `--output-dir`. `--input-dir` is not recursive. Inputs are `.tfrecord` files, sorted after path deduplication. `--max-segments` is a positive limit applied after that dedup. The same basename with identical bytes is kept once. The same basename with different bytes is an error. `--vehicle-only` is the default and keeps `TYPE_VEHICLE` laser labels; `--no-vehicle-only` keeps every type. Generated data under `/data/` is gitignored. The output directory is whatever the flag names.
+
+```bash
+.venv/bin/python tools/export_waymo_to_csv.py \
+  --input-file /path/to/segment.tfrecord \
+  --output-dir /tmp/waymo_csv
+```
+
+Each file must be one Perception segment: uncompressed TFRecord framing, one nonempty `Frame.context.name`, and records that parse as `Frame`. Mixed contexts, gzip-wrapped input, truncated records, checksum failures, and non-Perception payloads are rejected with the input path and record index. A record longer than 256 MiB is rejected before the payload is allocated.
+
+Clock: `timestamp_micros` is required and strictly increasing. Seconds are `(timestamp - first_timestamp) / 1e6` after the subtraction is done in integer microseconds. Coordinates: pose element `[3]` is x and `[7]` is y in the 16-element row-major ego-to-world matrix. Yaw is `atan2([4], [0])`. Only the first frame's XY translation is subtracted. World axes and absolute yaw are kept. Frame-zero yaw is not subtracted, `map_pose_offset` is not applied, and the CSV path does not use the full SE(3) transform.
+
+Labels come from `Frame.laser_labels` and `label.box`, not from `camera_synced_box` or label velocity metadata. A selected label must have an explicit finite `center_x`, `center_y`, `length`, `width`, and `heading`, with positive length and width. Missing box fields are not coerced to zero. The Waymo string `label.id` is the segment-local `gt_id` and must be CSV-safe. Duplicate ids in one frame are rejected. The same class filter feeds both files. Score is `1`. An empty selected set writes one detection row whose last six fields are the literal `nan`, and no ground-truth rows. Both files are staged and published together; a handled failure does not leave a new partial pair.
+
+World ground truth is `R(ego_yaw) · det_xy + shifted_ego_xy`. Heading is wrapped with `atan2(sin(heading + ego_yaw), cos(heading + ego_yaw))`, the same convention as `normalize_angle` in `types.hpp`. Dimensions are copied.
+
+### Benchmark
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DPREDICTION_BUILD_EXAMPLES=ON
+cmake --build build --target waymo_benchmark
+./build/waymo_benchmark \
+  --detections /tmp/waymo_csv/<segment>_detections.csv \
+  --ground-truth /tmp/waymo_csv/<segment>_ground_truth.csv
+./build/waymo_benchmark --dataset-dir /tmp/waymo_csv --svg-dir /tmp/waymo_svg
+```
+
+`--dataset-dir` pairs `<segment>_detections.csv` with `<segment>_ground_truth.csv` by that exact prefix, in sorted order. A missing counterpart is reported and the run exits nonzero. An empty directory is rejected. `--association-gate-m` and `--miss-threshold-m` default to `2`. `--timestamp-tolerance-s` defaults to `0.02` and must stay below half of the predictor's 0.1 s step.
+
+The runner validates the paired CSV itself. `CsvReader` can skip malformed rows, so its stream is used only after that check and must return the same frames. Each segment gets a fresh tracker with `PoseSource::Planar`, `TrackOutputPolicy::ConfirmedOnly`, and the default confirmation settings. Every frame, including sentinels, is processed at its own timestamp. `KinematicTrajectoryPredictor::predict` is called with that timestamp. Its world-frame output is not transformed again, and the tracks are not advanced a second time. The forecast is the default three modes over 3.0 s.
+
+At each anchor, confirmed track positions are matched to that frame's ground-truth centers by inclusive Euclidean distance. Ties break by track id, then Waymo id. The evaluator-facing `track_id` is the tracker's numeric id. Future samples of the matched Waymo id must fall after the anchor, stay in increasing order, and not be reused. The closest sample within tolerance is kept, and an exact distance tie keeps the earlier sample. Its observed timestamp is preserved. There is no interpolation. A missing waypoint, including the endpoint, drops the whole pair. A sample a few milliseconds before the nominal endpoint is valid when it is inside the tolerance.
+
+`evaluate_batch` runs on each nonempty frame batch. ADE and FDE sums and miss counts are pooled by pair across segments, not averaged as segment means. A miss is `minFDE > miss_threshold_m`. Valid input with no eligible pair prints count `0` and metrics `N/A`. `--svg-dir` writes one SVG per processed frame under a per-segment directory, centered on the current ego translation. Rendering does not change the printed scores.
+
+These scores are annotation-fed. The same laser labels are the tracker input and the future ground truth, so the numbers are not a detector benchmark and are not Waymo leaderboard scores. Objects must be confirmed before they are forecast, and a pair is dropped unless an observed sample covers the full horizon.
+
 ## Directory structure
 
 ```
@@ -172,7 +230,10 @@ Engineering decisions and verification notes live in [`docs/dev_log.md`](docs/de
 │   └── visualizer.hpp            # Header-only bird's-eye-view SVG renderer
 ├── tools/
 │   ├── run_bev_scenario.cpp      # Optional deterministic intersection demo
-│   └── make_gif.py               # Optional SVG-to-GIF conversion; not built by CMake
+│   ├── run_benchmark.cpp         # Optional Waymo CSV tracker/forecast benchmark
+│   ├── export_waymo_to_csv.py    # Perception TFRecord to paired CSV; not built by CMake
+│   ├── make_gif.py               # Optional SVG-to-GIF conversion; not built by CMake
+│   └── waymo_proto/              # Field-compatible Frame protos; compile for dataset_pb2
 ├── tests/
 │   ├── CMakeLists.txt                # GoogleTest v1.14.0 via FetchContent
 │   ├── test_ingestion.cpp            # Angle wrap and frame-transform tests

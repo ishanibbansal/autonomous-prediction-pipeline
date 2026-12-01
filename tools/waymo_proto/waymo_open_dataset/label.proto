@@ -1,0 +1,41 @@
+// Field-number-compatible subset of the Apache-2.0 Waymo Open Dataset label.proto.
+// tools/export_waymo_to_csv.py reads Label.box and Label.id. It does not use
+// camera_synced_box, metadata velocity, or keypoints.
+syntax = "proto2";
+
+package waymo.open_dataset;
+
+message Label {
+  message Box {
+    optional double center_x = 1;
+    optional double center_y = 2;
+    optional double center_z = 3;
+    optional double width = 4;
+    optional double length = 5;
+    optional double height = 6;
+    optional double heading = 7;
+  }
+
+  optional Box box = 1;
+
+  message Metadata {
+    optional double speed_x = 1;
+    optional double speed_y = 2;
+    optional double accel_x = 3;
+    optional double accel_y = 4;
+    optional double speed_z = 5;
+    optional double accel_z = 6;
+  }
+  optional Metadata metadata = 2;
+
+  enum Type {
+    TYPE_UNKNOWN = 0;
+    TYPE_VEHICLE = 1;
+    TYPE_PEDESTRIAN = 2;
+    TYPE_SIGN = 3;
+    TYPE_CYCLIST = 4;
+  }
+  optional Type type = 3;
+  optional string id = 4;
+  optional Box camera_synced_box = 12;
+}
