@@ -1,0 +1,10 @@
+{
+  "description": "Frozen Phase 4.2 canonical validation set. SHA-256 is of the vehicle-only _ground_truth.csv bytes produced by tools/export_waymo_to_csv.py. The CSV has no class column, so this freeze cannot repair an all-class export.",
+  "segments": {
+    "10072140764565668044_4060_000_4080_000": "32db0b179fd2a3ad1f7d1790dab8fa267b5d636b245946cf65dfbbacb1a155a7",
+    "10203656353524179475_7625_000_7645_000": "6cedf491e787ac9bc2930f1410fc09697a75703c8abce5fe4b958c6d6567f027",
+    "1024360143612057520_3580_000_3600_000": "f8ea40adad4aff38bad6d97b5d12f1a44f8eba3f8d3088e96e8475dbfc253ff6",
+    "10247954040621004675_2180_000_2200_000": "8b9b6e96e8821ec43c39d5a2b5110f264458bd5548f36067d8dd8c8bfb7926d5",
+    "10289507859301986274_4200_000_4220_000": "e4ae6eeeb2c92df345276f68312141f17ed97b8fe4573ab32d17042ee25e96d5"
+  }
+}

@@ -215,6 +215,12 @@ At each anchor, confirmed track positions are matched to that frame's ground-tru
 
 These scores are annotation-fed. The same laser labels are the tracker input and the future ground truth, so the numbers are not a detector benchmark and are not Waymo leaderboard scores. Objects must be confirmed before they are forecast, and a pair is dropped unless an observed sample covers the full horizon.
 
+## Milestone 4, Phase 2
+
+`ml/` is a self-contained PyTorch history predictor. It consumes vehicle-only `*_ground_truth.csv` files and does not import TensorFlow, the Waymo runtime, or the C++ library. The contract, frozen validation manifest, training commands, and ONNX export are in [`ml/README.md`](ml/README.md). Checkpoints and ONNX files under `/models/` are gitignored. Their SHA-256 and split provenance for the Phase 4.3 handoff are in `ml/artifacts/phase43_handoff.json`.
+
+Reported numbers are ground-truth-history validation, not tracker-fed scores. Phase 4.3 should compare this predictor and `KinematicTrajectoryPredictor` on the same matched anchors.
+
 ## Directory structure
 
 ```
@@ -228,6 +234,7 @@ These scores are annotation-fed. The same laser labels are the tracker input and
 │   ├── predictor.hpp             # Constant-speed three-mode trajectory forecast
 │   ├── metrics.hpp               # minADE, minFDE, and miss-rate evaluation
 │   └── visualizer.hpp            # Header-only bird's-eye-view SVG renderer
+├── ml/                          # Phase 4.2 PyTorch history predictor; see ml/README.md
 ├── tools/
 │   ├── run_bev_scenario.cpp      # Optional deterministic intersection demo
 │   ├── run_benchmark.cpp         # Optional Waymo CSV tracker/forecast benchmark
