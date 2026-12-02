@@ -4,7 +4,7 @@ PyTorch package for a three-mode, 3-second vehicle trajectory predictor. It read
 
 These scores are **ground-truth-history validation**. The same laser-label history is the input. They are not tracker-fed, not a detector benchmark, and not Waymo leaderboard scores. Validation selects the checkpoint; it is not an independent test set. Neither 27,030 examples nor an improvement over 0.540 m is a Phase 4.2 acceptance criterion.
 
-In Phase 4.3, compare this predictor and the kinematic predictor on the same tracker-fed, matched anchors. If this history policy covers fewer anchors, report that and score both on the common cohort, or separately identify any fallback results.
+Phase 4.3 consumes this contract from tracker state, not from these CSVs. `TrackHistoryBuffer` and `OnnxTrajectoryPredictor` rebuild the same features and score both predictors on the common tracker-fed cohort. A miss drops the track from `ConfirmedOnly`; reacquisition does not reuse pre-gap history, and that coverage gap is reported rather than filled with filter velocity or a kinematic fallback. See the repository README for the C++ build and the paired benchmark.
 
 ## Vehicle-only provenance
 

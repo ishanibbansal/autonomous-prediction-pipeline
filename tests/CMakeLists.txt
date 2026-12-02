@@ -98,3 +98,33 @@ target_link_libraries(test_visualizer PRIVATE
   Eigen3::Eigen
 )
 gtest_discover_tests(test_visualizer)
+
+add_executable(test_paired_cohort test_paired_cohort.cpp)
+target_link_libraries(test_paired_cohort PRIVATE
+  prediction_lib
+  GTest::gtest_main
+  Eigen3::Eigen
+)
+gtest_discover_tests(test_paired_cohort)
+
+if(PREDICTION_ENABLE_ONNX)
+  add_executable(test_history_features test_history_features.cpp)
+  target_link_libraries(test_history_features PRIVATE
+    prediction_onnx
+    prediction_lib
+    GTest::gtest_main
+    Eigen3::Eigen
+  )
+  gtest_discover_tests(test_history_features)
+
+  add_executable(test_onnx_predictor test_onnx_predictor.cpp)
+  target_compile_definitions(test_onnx_predictor PRIVATE
+    PREDICTION_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  target_link_libraries(test_onnx_predictor PRIVATE
+    prediction_onnx
+    prediction_lib
+    GTest::gtest_main
+    Eigen3::Eigen
+  )
+  gtest_discover_tests(test_onnx_predictor)
+endif()

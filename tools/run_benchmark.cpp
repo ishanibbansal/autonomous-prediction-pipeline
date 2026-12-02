@@ -12,6 +12,13 @@
 #include "prediction/predictor.hpp"
 #include "prediction/tracker.hpp"
 #include "prediction/visualizer.hpp"
+#if PREDICTION_ENABLE_ONNX
+#include "prediction/onnx_predictor.hpp"
+#include "prediction/paired_cohort.hpp"
+#include "prediction/sha256.hpp"
+#include <chrono>
+#include <unordered_map>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -24,6 +31,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -43,6 +51,7 @@ struct Options {
   std::string ground_truth;
   std::string dataset_dir;
   std::string svg_dir;
+  std::string onnx_model;
   double association_gate_m{2.0};
   double miss_threshold_m{2.0};
   double timestamp_tolerance_s{0.02};
@@ -50,6 +59,7 @@ struct Options {
   bool have_ground_truth{false};
   bool have_dataset{false};
   bool have_svg{false};
+  bool have_onnx_model{false};
 };
 
 struct GtObject {
@@ -103,6 +113,29 @@ struct SegmentResult {
   std::string name;
   Pool pool;
   std::vector<FrameViz> frames;
+#if PREDICTION_ENABLE_ONNX
+  struct CohortBlock {
+    prediction::MetricPool kinematic_all;
+    prediction::MetricPool kinematic_all_moving;
+    prediction::MetricPool neural_eligible;
+    prediction::MetricPool neural_eligible_moving;
+    prediction::MetricPool common_kinematic;
+    prediction::MetricPool common_neural;
+    prediction::MetricPool common_kinematic_moving;
+    prediction::MetricPool common_neural_moving;
+    std::vector<prediction::AnchorKey> common_kinematic_keys;
+    std::vector<prediction::AnchorKey> common_neural_keys;
+    std::size_t unmatched{0};
+    std::size_t incomplete{0};
+    std::size_t neural_exclusions{0};
+    double neural_seconds{0.0};
+    double kinematic_seconds{0.0};
+    std::size_t neural_forecasts{0};
+    std::size_t kinematic_forecasts{0};
+    bool active{false};
+  };
+  CohortBlock cohort;
+#endif
 };
 
 struct MatchChoice {
@@ -138,7 +171,7 @@ void usage() {
   std::cerr
       << "usage: waymo_benchmark (--detections <file> --ground-truth <file> | --dataset-dir <dir>)\n"
       << "         [--svg-dir <dir>] [--association-gate-m N] [--miss-threshold-m N]\n"
-      << "         [--timestamp-tolerance-s N]\n";
+      << "         [--timestamp-tolerance-s N] [--onnx-model <path>]\n";
 }
 
 std::string require_value(int& index, int argc, char** argv, const char* flag) {
@@ -194,6 +227,9 @@ Options parse_options(int argc, char** argv) {
     } else if (arg == "--timestamp-tolerance-s") {
       options.timestamp_tolerance_s = parse_option_number(
           require_value(index, argc, argv, "--timestamp-tolerance-s"), "--timestamp-tolerance-s");
+    } else if (arg == "--onnx-model") {
+      options.onnx_model = require_value(index, argc, argv, "--onnx-model");
+      options.have_onnx_model = true;
     } else {
       std::cerr << "waymo_benchmark: unknown argument '" << arg << "'\n";
       usage();
@@ -201,6 +237,13 @@ Options parse_options(int argc, char** argv) {
     }
   }
 
+#if !PREDICTION_ENABLE_ONNX
+  if (options.have_onnx_model) {
+    fail("--onnx-model requires a build with -DPREDICTION_ENABLE_ONNX=ON and an ONNX Runtime "
+         "C/C++ SDK (-DONNXRUNTIME_ROOT=<sdk>). This binary was configured without ONNX. "
+         "Reconfigure; do not point --onnx-model at a Python wheel.");
+  }
+#endif
   const bool pair = options.have_detections || options.have_ground_truth;
   if (pair == options.have_dataset || (pair && !(options.have_detections && options.have_ground_truth))) {
     std::cerr << "waymo_benchmark: pass either --detections and --ground-truth, or --dataset-dir\n";
@@ -698,11 +741,19 @@ bool select_sample(const std::vector<GtSample>& samples, double target, double a
 
 SegmentResult score_segment(const SegmentData& segment, const Options& options,
                             const prediction::KinematicTrajectoryPredictor& predictor,
-                            const prediction::TrajectoryEvaluator& evaluator) {
+                            const prediction::TrajectoryEvaluator& evaluator
+#if PREDICTION_ENABLE_ONNX
+                            ,
+                            const prediction::OnnxTrajectoryPredictor* neural
+#endif
+) {
   prediction::TrackerConfig tracker_config;
   tracker_config.pose_source = prediction::PoseSource::Planar;
   tracker_config.output_policy = prediction::TrackOutputPolicy::ConfirmedOnly;
   prediction::MultiObjectTracker tracker(tracker_config);
+#if PREDICTION_ENABLE_ONNX
+  prediction::TrackHistoryBuffer history;
+#endif
 
   SegmentResult result;
   result.name = segment.name;
@@ -710,9 +761,44 @@ SegmentResult score_segment(const SegmentData& segment, const Options& options,
     const std::vector<prediction::TrackState>& live = tracker.process_frame(frame);
     std::vector<prediction::TrackState> confirmed = live;
     std::vector<prediction::PredictedTrajectory> forecasts;
+#if PREDICTION_ENABLE_ONNX
+    std::vector<prediction::PredictedTrajectory> neural_forecasts;
+    std::unordered_map<std::uint64_t, std::size_t> neural_by_id;
+    if (neural != nullptr) {
+      const auto neural_start = std::chrono::steady_clock::now();
+      history.update(frame.frame_id, frame.timestamp, confirmed);
+      neural_forecasts = neural->predict(confirmed, history);
+      result.cohort.neural_seconds +=
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - neural_start).count();
+      result.cohort.neural_forecasts += neural_forecasts.size();
+      for (std::size_t index = 0; index < neural_forecasts.size(); ++index) {
+        if (!neural_by_id.emplace(neural_forecasts[index].track_id, index).second) {
+          fail(segment.name + ": duplicate neural track_id");
+        }
+      }
+    }
+    const auto kinematic_start = std::chrono::steady_clock::now();
+#endif
     if (!confirmed.empty()) {
       forecasts = predictor.predict(confirmed, frame.timestamp);
     }
+#if PREDICTION_ENABLE_ONNX
+    std::unordered_map<std::uint64_t, std::size_t> kinematic_by_id;
+    if (neural != nullptr) {
+      result.cohort.kinematic_seconds +=
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - kinematic_start).count();
+      result.cohort.kinematic_forecasts += forecasts.size();
+      result.cohort.active = true;
+      // Dual mode joins both predictors by track_id. Positional lookup stays on
+      // the kinematic-only path so an absent --onnx-model keeps the old CLI.
+      for (std::size_t index = 0; index < forecasts.size(); ++index) {
+        if (!kinematic_by_id.emplace(forecasts[index].track_id, index).second) {
+          fail(segment.name + ": frame " + std::to_string(frame.frame_id) +
+               ": duplicate kinematic track_id");
+        }
+      }
+    }
+#endif
     result.pool.frames += 1U;
     result.pool.candidates += confirmed.size();
 
@@ -754,6 +840,35 @@ SegmentResult score_segment(const SegmentData& segment, const Options& options,
       matches.emplace_back(choice.track_index, choice.gt_index);
     }
     result.pool.unmatched += confirmed.size() - matches.size();
+#if PREDICTION_ENABLE_ONNX
+    std::vector<prediction::AnchorObservation> frame_observations;
+    std::vector<char> scored_moving;
+    std::vector<prediction::PredictedTrajectory> neural_aligned;
+    std::vector<prediction::PredictedTrajectory> common_kinematic_aligned;
+    std::vector<prediction::GroundTruthTrajectory> neural_truth;
+    std::vector<char> neural_moving;
+    std::vector<prediction::AnchorKey> neural_keys;
+    if (neural != nullptr) {
+      std::vector<char> matched_track(confirmed.size(), 0);
+      for (const auto& match : matches) {
+        matched_track[match.first] = 1;
+      }
+      for (std::size_t track_index = 0; track_index < confirmed.size(); ++track_index) {
+        if (matched_track[track_index] != 0) {
+          continue;
+        }
+        prediction::AnchorObservation observation;
+        observation.key.segment = segment.name;
+        observation.key.frame_id = frame.frame_id;
+        observation.key.track_id = confirmed[track_index].track_id;
+        observation.matched = false;
+        observation.has_kinematic_forecast = true;
+        observation.has_neural_forecast =
+            neural_by_id.find(confirmed[track_index].track_id) != neural_by_id.end();
+        frame_observations.push_back(observation);
+      }
+    }
+#endif
 
     std::vector<prediction::PredictedTrajectory> aligned_predictions;
     std::vector<prediction::GroundTruthTrajectory> aligned_truth;
@@ -761,7 +876,23 @@ SegmentResult score_segment(const SegmentData& segment, const Options& options,
     for (const auto& match : matches) {
       const prediction::TrackState& track = confirmed[match.first];
       const GtObject& object = objects[match.second];
-      const prediction::PredictedTrajectory& forecast = forecasts[match.first];
+#if PREDICTION_ENABLE_ONNX
+      const prediction::PredictedTrajectory* forecast_ptr = nullptr;
+      if (neural != nullptr) {
+        const auto kinematic_match = kinematic_by_id.find(track.track_id);
+        if (kinematic_match == kinematic_by_id.end()) {
+          fail(segment.name + ": frame " + std::to_string(frame.frame_id) +
+               ": missing kinematic forecast for track_id " +
+               std::to_string(track.track_id));
+        }
+        forecast_ptr = &forecasts[kinematic_match->second];
+      } else {
+        forecast_ptr = &forecasts[match.first];
+      }
+#else
+      const prediction::PredictedTrajectory* forecast_ptr = &forecasts[match.first];
+#endif
+      const prediction::PredictedTrajectory& forecast = *forecast_ptr;
       if (forecast.modes.empty()) {
         fail(segment.name + ": frame " + std::to_string(frame.frame_id) +
              ": predictor returned no modes");
@@ -816,6 +947,20 @@ SegmentResult score_segment(const SegmentData& segment, const Options& options,
       }
       if (!complete) {
         result.pool.skipped += 1U;
+#if PREDICTION_ENABLE_ONNX
+        if (neural != nullptr) {
+          prediction::AnchorObservation observation;
+          observation.key.segment = segment.name;
+          observation.key.frame_id = frame.frame_id;
+          observation.key.track_id = track.track_id;
+          observation.key.gt_id = object.id;
+          observation.matched = true;
+          observation.complete_future = false;
+          observation.has_kinematic_forecast = true;
+          observation.has_neural_forecast = neural_by_id.find(track.track_id) != neural_by_id.end();
+          frame_observations.push_back(observation);
+        }
+#endif
         continue;
       }
       if (!result.pool.have_delta || pair_max_delta > result.pool.max_delta) {
@@ -825,6 +970,52 @@ SegmentResult score_segment(const SegmentData& segment, const Options& options,
       aligned_predictions.push_back(forecast);
       aligned_truth.push_back(truth);
       viz_truth.push_back(truth);
+#if PREDICTION_ENABLE_ONNX
+      if (neural != nullptr) {
+        if (forecast.track_id != track.track_id) {
+          fail(segment.name + ": kinematic forecast is not joined by track_id");
+        }
+        const double moving_distance =
+            std::hypot(truth.waypoints.back().position.x() - object.x,
+                       truth.waypoints.back().position.y() - object.y);
+        if (!std::isfinite(moving_distance)) {
+          fail(segment.name + ": non-finite ground-truth displacement");
+        }
+        const bool moving = prediction::displacement_is_moving(moving_distance);
+        scored_moving.push_back(static_cast<char>(moving ? 1 : 0));
+        prediction::AnchorObservation observation;
+        observation.key.segment = segment.name;
+        observation.key.frame_id = frame.frame_id;
+        observation.key.track_id = track.track_id;
+        observation.key.gt_id = object.id;
+        observation.matched = true;
+        observation.complete_future = true;
+        observation.has_kinematic_forecast = true;
+        observation.moving = moving;
+        const auto neural_match = neural_by_id.find(track.track_id);
+        observation.has_neural_forecast = neural_match != neural_by_id.end();
+        frame_observations.push_back(observation);
+        if (observation.has_neural_forecast) {
+          const prediction::PredictedTrajectory& neural_forecast = neural_forecasts[neural_match->second];
+          if (neural_forecast.modes.size() != forecast.modes.size() ||
+              neural_forecast.modes.empty() ||
+              neural_forecast.modes.front().waypoints.size() != waypoint_count) {
+            fail(segment.name + ": neural forecast does not share the kinematic horizon");
+          }
+          for (std::size_t step = 0; step < waypoint_count; ++step) {
+            if (neural_forecast.modes.front().waypoints[step].timestamp !=
+                forecast.modes.front().waypoints[step].timestamp) {
+              fail(segment.name + ": neural and kinematic timestamps do not share the grid");
+            }
+          }
+          neural_aligned.push_back(neural_forecast);
+          common_kinematic_aligned.push_back(forecast);
+          neural_truth.push_back(truth);
+          neural_moving.push_back(static_cast<char>(moving ? 1 : 0));
+          neural_keys.push_back(observation.key);
+        }
+      }
+#endif
     }
 
     std::vector<prediction::TrajectoryMetrics> frame_metrics;
@@ -841,6 +1032,58 @@ SegmentResult score_segment(const SegmentData& segment, const Options& options,
       }
       frame_metrics = summary.per_track;
     }
+#if PREDICTION_ENABLE_ONNX
+    if (neural != nullptr) {
+      if (frame_metrics.size() != scored_moving.size()) {
+        fail(segment.name + ": kinematic cohort size drifted from the shared future set");
+      }
+      for (std::size_t index = 0; index < frame_metrics.size(); ++index) {
+        const prediction::TrajectoryMetrics& metrics = frame_metrics[index];
+        result.cohort.kinematic_all.add(metrics.min_ade, metrics.min_fde, metrics.is_miss);
+        if (scored_moving[index] != 0) {
+          result.cohort.kinematic_all_moving.add(metrics.min_ade, metrics.min_fde, metrics.is_miss);
+        }
+      }
+      if (!neural_aligned.empty()) {
+        const prediction::BatchMetricsSummary neural_summary =
+            evaluator.evaluate_batch(neural_aligned, neural_truth);
+        const prediction::BatchMetricsSummary common_kinematic =
+            evaluator.evaluate_batch(common_kinematic_aligned, neural_truth);
+        if (neural_summary.per_track.size() != neural_keys.size() ||
+            common_kinematic.per_track.size() != neural_keys.size()) {
+          fail(segment.name + ": common cohort size mismatch");
+        }
+        for (std::size_t index = 0; index < neural_keys.size(); ++index) {
+          const prediction::TrajectoryMetrics& neural_metrics = neural_summary.per_track[index];
+          const prediction::TrajectoryMetrics& kinematic_metrics = common_kinematic.per_track[index];
+          result.cohort.neural_eligible.add(neural_metrics.min_ade, neural_metrics.min_fde,
+                                            neural_metrics.is_miss);
+          result.cohort.common_neural.add(neural_metrics.min_ade, neural_metrics.min_fde,
+                                          neural_metrics.is_miss);
+          result.cohort.common_kinematic.add(kinematic_metrics.min_ade, kinematic_metrics.min_fde,
+                                             kinematic_metrics.is_miss);
+          result.cohort.common_neural_keys.push_back(neural_keys[index]);
+          result.cohort.common_kinematic_keys.push_back(neural_keys[index]);
+          if (neural_moving[index] != 0) {
+            result.cohort.neural_eligible_moving.add(neural_metrics.min_ade, neural_metrics.min_fde,
+                                                    neural_metrics.is_miss);
+            result.cohort.common_neural_moving.add(neural_metrics.min_ade, neural_metrics.min_fde,
+                                                   neural_metrics.is_miss);
+            result.cohort.common_kinematic_moving.add(kinematic_metrics.min_ade,
+                                                      kinematic_metrics.min_fde,
+                                                      kinematic_metrics.is_miss);
+          }
+        }
+      }
+      const prediction::CohortMembership membership = prediction::classify_anchors(frame_observations);
+      result.cohort.unmatched += membership.unmatched_confirmed;
+      result.cohort.incomplete += membership.incomplete_futures;
+      result.cohort.neural_exclusions += membership.neural_exclusions;
+      if (membership.common_kinematic != membership.common_neural) {
+        fail(segment.name + ": common cohort keys diverged inside one frame");
+      }
+    }
+#endif
 
     if (options.have_svg) {
       FrameViz viz;
@@ -866,6 +1109,76 @@ std::string format_metric(bool available, double value) {
   out << std::setprecision(17) << value;
   return out.str();
 }
+
+#if PREDICTION_ENABLE_ONNX
+void print_cohort_row(const std::string& name, const prediction::MetricPool& pool) {
+  const bool scored = !pool.empty();
+  std::cout << "  " << name << " evaluated_trajectories " << pool.evaluated << " mean_min_ade "
+            << format_metric(scored, pool.mean_ade()) << " mean_min_fde "
+            << format_metric(scored, pool.mean_fde()) << " miss_rate "
+            << format_metric(scored, pool.miss_rate()) << "\n";
+}
+
+void print_latency(const std::string& prefix, double seconds, std::size_t frames, std::size_t forecasts) {
+  const bool have_frames = frames > 0U;
+  const bool have_forecasts = forecasts > 0U;
+  std::cout << "  " << prefix << "_mean_ms_per_frame "
+            << format_metric(have_frames, have_frames ? 1000.0 * seconds / static_cast<double>(frames) : 0.0)
+            << "\n";
+  std::cout << "  " << prefix << "_forecasts " << forecasts << "\n";
+  std::cout << "  " << prefix << "_mean_us_per_forecast "
+            << format_metric(have_forecasts,
+                             have_forecasts ? 1.0e6 * seconds / static_cast<double>(forecasts) : 0.0)
+            << "\n";
+}
+
+void print_cohort(const std::string& title, const SegmentResult::CohortBlock& cohort, std::size_t frames,
+                  bool overall) {
+  if (!cohort.active) {
+    return;
+  }
+  if (cohort.common_kinematic_keys != cohort.common_neural_keys) {
+    fail(title + ": common kinematic and neural anchor keys differ");
+  }
+  std::cout << title << " cohort annotation-fed tracker validation\n";
+  std::cout << "  head_to_head common cohort; coverage is kinematic_all and neural_eligible\n";
+  std::cout << "  not_detector_benchmark 1 not_waymo_leaderboard 1 not_phase42_gt_history 1\n";
+  std::cout << "  neural_mode_index_is_not_maneuver 1 position_covariance_not_modeled 1\n";
+  std::cout << "  unmatched_confirmed_tracks " << cohort.unmatched << "\n";
+  std::cout << "  matched_incomplete_futures " << cohort.incomplete << "\n";
+  std::cout << "  neural_history_exclusions " << cohort.neural_exclusions << "\n";
+  std::cout << "  common_membership_identical 1 common_anchors " << cohort.common_kinematic_keys.size()
+            << "\n";
+  print_cohort_row("kinematic_all", cohort.kinematic_all);
+  print_cohort_row("kinematic_all_moving", cohort.kinematic_all_moving);
+  print_cohort_row("neural_eligible", cohort.neural_eligible);
+  print_cohort_row("neural_eligible_moving", cohort.neural_eligible_moving);
+  print_cohort_row("common_kinematic", cohort.common_kinematic);
+  print_cohort_row("common_neural", cohort.common_neural);
+  print_cohort_row("common_kinematic_moving", cohort.common_kinematic_moving);
+  print_cohort_row("common_neural_moving", cohort.common_neural_moving);
+  print_latency("kinematic", cohort.kinematic_seconds, frames, cohort.kinematic_forecasts);
+  print_latency("neural", cohort.neural_seconds, frames, cohort.neural_forecasts);
+  if (overall) {
+    std::cout << "  svg_dir kinematic_only\n";
+  }
+}
+
+std::string cpu_model() {
+  std::ifstream cpuinfo("/proc/cpuinfo");
+  std::string line;
+  while (std::getline(cpuinfo, line)) {
+    const std::string prefix = "model name";
+    if (line.compare(0, prefix.size(), prefix) == 0) {
+      const auto colon = line.find(':');
+      if (colon != std::string::npos && colon + 2 < line.size()) {
+        return line.substr(colon + 2);
+      }
+    }
+  }
+  return "unknown";
+}
+#endif
 
 void print_pool(const std::string& title, const Pool& pool) {
   const bool scored = pool.evaluated > 0U;
@@ -960,19 +1273,99 @@ int main(int argc, char** argv) {
     metrics_config.miss_threshold_meters = options.miss_threshold_m;
     metrics_config.timestamp_tolerance = options.timestamp_tolerance_s;
     prediction::TrajectoryEvaluator evaluator(metrics_config);
+#if PREDICTION_ENABLE_ONNX
+    std::optional<prediction::OnnxTrajectoryPredictor> neural;
+    if (options.have_onnx_model) {
+      neural.emplace(options.onnx_model);
+      // One discarded CPU batch before the first scored frame. Scored frames are not repeated.
+      std::vector<float> warmup(prediction::HistoryFeature::kRows * prediction::HistoryFeature::kChannels, 0.0F);
+      (void)neural->infer_features(warmup.data(), 1U);
+      std::cout << "label annotation-fed tracker validation\n";
+      std::cout << "comparison head_to_head is the common cohort; all-eligible rows are coverage\n";
+      std::cout << "not_detector_benchmark 1\n";
+      std::cout << "not_waymo_leaderboard 1\n";
+      std::cout << "not_phase42_gt_history 1\n";
+      std::cout << "neural_history_policy 3 fresh confirmed rows including the anchor; a miss drops "
+                   "the track from ConfirmedOnly and reacquisition does not reuse pre-gap history\n";
+      std::cout << "position_covariance zero placeholder; the model does not predict uncertainty\n";
+      std::cout << "neural_mode_indices are model order, not straight/left/right, and are not "
+                   "calibrated maneuver probabilities\n";
+      std::cout << "svg kinematic_only\n";
+      std::cout << "cpu " << cpu_model() << "\n";
+#ifndef PREDICTION_BUILD_TYPE
+#define PREDICTION_BUILD_TYPE "unspecified"
+#endif
+      std::cout << "build_type " << PREDICTION_BUILD_TYPE << "\n";
+      std::cout << "onnxruntime " << neural->runtime_version() << "\n";
+      std::cout << "ort_intra_op_threads " << neural->config().intra_op_threads << "\n";
+      std::cout << "ort_inter_op_threads " << neural->config().inter_op_threads << "\n";
+      std::cout << "ort_graph_optimization ORT_ENABLE_ALL\n";
+      std::cout << "ort_execution_mode ORT_SEQUENTIAL\n";
+      std::cout << "warmup discarded_cpu_batch_1_before_scored_frames; scored frames not repeated\n";
+      std::cout << "model_sha256 " << prediction::sha256_file(options.onnx_model) << "\n";
+    }
+#endif
 
     std::vector<SegmentResult> results;
     for (const auto& job : jobs) {
       const SegmentData segment = load_segment(job.first, job.second.first, job.second.second);
-      results.push_back(score_segment(segment, options, predictor, evaluator));
+      results.push_back(score_segment(segment, options, predictor, evaluator
+#if PREDICTION_ENABLE_ONNX
+                                      ,
+                                      neural ? &*neural : nullptr
+#endif
+                                      ));
     }
 
     Pool overall;
+#if PREDICTION_ENABLE_ONNX
+    SegmentResult::CohortBlock overall_cohort;
+    std::size_t overall_frames = 0;
+#endif
     for (const SegmentResult& result : results) {
       print_pool("segment " + result.name, result.pool);
+#if PREDICTION_ENABLE_ONNX
+      if (result.cohort.active) {
+        if (result.cohort.kinematic_all.evaluated != result.pool.evaluated) {
+          fail(result.name + ": kinematic_all drifted from the existing evaluated count");
+        }
+        print_cohort("segment " + result.name, result.cohort, result.pool.frames, false);
+        overall_cohort.kinematic_all.accumulate(result.cohort.kinematic_all);
+        overall_cohort.kinematic_all_moving.accumulate(result.cohort.kinematic_all_moving);
+        overall_cohort.neural_eligible.accumulate(result.cohort.neural_eligible);
+        overall_cohort.neural_eligible_moving.accumulate(result.cohort.neural_eligible_moving);
+        overall_cohort.common_kinematic.accumulate(result.cohort.common_kinematic);
+        overall_cohort.common_neural.accumulate(result.cohort.common_neural);
+        overall_cohort.common_kinematic_moving.accumulate(result.cohort.common_kinematic_moving);
+        overall_cohort.common_neural_moving.accumulate(result.cohort.common_neural_moving);
+        overall_cohort.common_kinematic_keys.insert(overall_cohort.common_kinematic_keys.end(),
+                                                    result.cohort.common_kinematic_keys.begin(),
+                                                    result.cohort.common_kinematic_keys.end());
+        overall_cohort.common_neural_keys.insert(overall_cohort.common_neural_keys.end(),
+                                                 result.cohort.common_neural_keys.begin(),
+                                                 result.cohort.common_neural_keys.end());
+        overall_cohort.unmatched += result.cohort.unmatched;
+        overall_cohort.incomplete += result.cohort.incomplete;
+        overall_cohort.neural_exclusions += result.cohort.neural_exclusions;
+        overall_cohort.neural_seconds += result.cohort.neural_seconds;
+        overall_cohort.kinematic_seconds += result.cohort.kinematic_seconds;
+        overall_cohort.neural_forecasts += result.cohort.neural_forecasts;
+        overall_cohort.kinematic_forecasts += result.cohort.kinematic_forecasts;
+        overall_cohort.active = true;
+        overall_frames += result.pool.frames;
+      }
+#endif
       accumulate(overall, result.pool);
     }
     print_pool(results.size() == 1U ? "overall" : "overall", overall);
+#if PREDICTION_ENABLE_ONNX
+    if (overall_cohort.active) {
+      if (overall_cohort.kinematic_all.evaluated != overall.evaluated) {
+        fail("overall kinematic_all drifted from the existing evaluated count");
+      }
+      print_cohort("overall", overall_cohort, overall_frames, true);
+    }
+#endif
 
     if (options.have_svg) {
       for (SegmentResult& result : results) {

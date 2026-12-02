@@ -219,7 +219,40 @@ These scores are annotation-fed. The same laser labels are the tracker input and
 
 `ml/` is a self-contained PyTorch history predictor. It consumes vehicle-only `*_ground_truth.csv` files and does not import TensorFlow, the Waymo runtime, or the C++ library. The contract, frozen validation manifest, training commands, and ONNX export are in [`ml/README.md`](ml/README.md). Checkpoints and ONNX files under `/models/` are gitignored. Their SHA-256 and split provenance for the Phase 4.3 handoff are in `ml/artifacts/phase43_handoff.json`.
 
-Reported numbers are ground-truth-history validation, not tracker-fed scores. Phase 4.3 should compare this predictor and `KinematicTrajectoryPredictor` on the same matched anchors.
+Reported numbers are ground-truth-history validation, not tracker-fed scores. Phase 4.3 compares this predictor and `KinematicTrajectoryPredictor` on the same tracker-fed matched anchors.
+
+## Milestone 4, Phase 3
+
+`PREDICTION_ENABLE_ONNX` is OFF by default. An OFF configure does not search for, include, link, or require ONNX Runtime. `prediction_lib` stays header-only with Eigen only. `waymo_benchmark` remains under `PREDICTION_BUILD_EXAMPLES`.
+
+When the option is ON, CMake selects `include/onnxruntime_cxx_api.h` and `libonnxruntime.so` together from one SDK prefix: `ONNXRUNTIME_ROOT` (a CMake cache variable or the same environment variable), then each `CMAKE_PREFIX_PATH` entry. A header from one prefix is not paired with a library from another. That pair is the imported target `onnxruntime::onnxruntime`, linked privately by `prediction_onnx`. Discovery failure is a configure error. The Python wheel is not a C++ SDK, and configuration does not download binaries.
+
+Verified setup on this workstation: ONNX Runtime 1.32.0, Linux x86-64 CPU C/C++ SDK at a local prefix such as `/opt/onnxruntime`. The runtime SONAME is `libonnxruntime.so.1`. Resolve it with the dynamic linker (`ldconfig` or `LD_LIBRARY_PATH`); the project does not hardcode that prefix or an RPATH. Python `onnxruntime==1.32.0` is the CPU reference runtime. Do not commit the SDK, checkpoints, ONNX files, or Waymo CSVs.
+
+```bash
+cmake -S . -B build-phase43 -DCMAKE_BUILD_TYPE=Release \
+  -DPREDICTION_BUILD_EXAMPLES=ON \
+  -DPREDICTION_ENABLE_ONNX=ON \
+  -DONNXRUNTIME_ROOT=/opt/onnxruntime
+cmake --build build-phase43 -j18
+PYTHONPATH=. .venv/bin/python tools/generate_ort_parity_fixtures.py \
+  --model models/history_predictor.onnx \
+  --val-dir data/waymo_val \
+  --output-dir build-phase43/parity
+PREDICTION_PARITY_DIR="$PWD/build-phase43/parity" \
+  ctest --test-dir build-phase43 --output-on-failure
+./build-phase43/waymo_benchmark \
+  --dataset-dir data/waymo_val \
+  --onnx-model models/history_predictor.onnx
+```
+
+Generate the parity fixtures before CTest, and point `PREDICTION_PARITY_DIR` at that directory. The tests fail, they do not skip, when those fixtures are missing. An OFF binary still parses `--onnx-model` and exits with an enablement hint. Without that flag the kinematic-only CLI and printed pool are unchanged. In a dual run both forecasts are joined by `track_id`; a duplicate kinematic id or a missing kinematic forecast for a matched track is an error.
+
+`TrackHistoryBuffer` is updated once per frame with the whole `ConfirmedOnly` snapshot, including empty snapshots and tracks that have no ground-truth match. A miss removes the track from that snapshot, so both predictors lose it. Reacquisition does not reuse pre-gap history. The kinematic predictor can forecast on the first confirmed frame after the gap. The neural predictor needs three fresh confirmed rows, including the current anchor. That coverage gap is reported as `neural_history_exclusions`. It is not a kinematic fallback, and the tracker is not switched to `ConfirmedAndLost`.
+
+`OnnxTrajectoryPredictor` loads one CPU `Ort::Session` for the explicit model path. Eligible tracks are batched in snapshot order. Ineligible tracks have no forecast entry. An empty batch does not call the runtime. Model outputs stay in model order. They are not straight/left/right labels and they are not calibrated maneuver probabilities. Position covariance is a zero placeholder. `--svg-dir` in a dual run still renders the kinematic forecast only.
+
+The printed label is annotation-fed tracker validation. Head-to-head numbers are the common cohort: the same `(segment, frame_id, track_id, gt_id)` keys and the same selected ground-truth future. `kinematic_all` and `neural_eligible` are coverage, not the comparison. Moving is ground-truth displacement from the matched anchor position to the final selected future, strictly greater than 1 m. These are not detector scores, not Waymo leaderboard scores, and not a reproduction of the Phase 4.2 ground-truth-history evaluation.
 
 ## Directory structure
 
@@ -233,11 +266,16 @@ Reported numbers are ground-truth-history validation, not tracker-fed scores. Ph
 │   ├── tracker.hpp               # Multi-object lifecycle: confirm, coast, prune, birth
 │   ├── predictor.hpp             # Constant-speed three-mode trajectory forecast
 │   ├── metrics.hpp               # minADE, minFDE, and miss-rate evaluation
-│   └── visualizer.hpp            # Header-only bird's-eye-view SVG renderer
+│   ├── visualizer.hpp            # Header-only bird's-eye-view SVG renderer
+│   ├── onnx_predictor.hpp        # Optional tracker-history ONNX forecast; no ORT types
+│   ├── paired_cohort.hpp         # Shared-anchor cohort membership for the dual benchmark
+│   └── sha256.hpp                # Artifact digest used by the benchmark and parity tests
 ├── ml/                          # Phase 4.2 PyTorch history predictor; see ml/README.md
+├── src/onnx_predictor.cpp       # Optional ONNX Runtime session; not in prediction_lib
 ├── tools/
 │   ├── run_bev_scenario.cpp      # Optional deterministic intersection demo
 │   ├── run_benchmark.cpp         # Optional Waymo CSV tracker/forecast benchmark
+│   ├── generate_ort_parity_fixtures.py  # CPU ORT references for the C++ parity tests
 │   ├── export_waymo_to_csv.py    # Perception TFRecord to paired CSV; not built by CMake
 │   ├── make_gif.py               # Optional SVG-to-GIF conversion; not built by CMake
 │   └── waymo_proto/              # Field-compatible Frame protos; compile for dataset_pb2
