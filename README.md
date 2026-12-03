@@ -1,6 +1,6 @@
 # Autonomous Prediction Pipeline
 
-[![CI](https://github.com/ishanibbansal/autonomous-prediction-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/ishanibbansal/autonomous-prediction-pipeline/actions/workflows/ci.yml)
+[![C++17 Core Tests](https://github.com/ishanibbansal/autonomous-prediction-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/ishanibbansal/autonomous-prediction-pipeline/actions/workflows/ci.yml)
 
 A C++17 pipeline that tracks vehicles from streaming detections and predicts three possible trajectories over the next 3 seconds. It benchmarks a header-only kinematic baseline and an optional ONNX Runtime neural predictor on the Waymo Open Dataset.
 
